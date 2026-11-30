@@ -25,7 +25,7 @@ struct EvaluationWeights {
     // The zero weight below deliberately disables its strategic contribution
     // while isolating the earlier evaluator regression. Tests set this weight
     // explicitly when validating consolidation-potential calculations.
-    double consolidationPotential{0.0};
+    double consolidationPotential{0.30};
     double threatExposure{1.0};
     double fragmentation{0.20};
 
