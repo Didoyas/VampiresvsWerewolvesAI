@@ -44,6 +44,9 @@ struct HouseObjective {
 struct GroupDirective {
     Position source{};
     Population population{0};
+    bool hasRegroupTarget{false};
+    Position regroupTarget{};
+    Population regroupPartnerPopulation{0};
     bool hasTarget{false};
     bool primaryTarget{false};
     Position target{};
@@ -62,6 +65,8 @@ struct CoordinationResult {
     std::size_t groupsAssigned{0};
     std::size_t distinctTargetsAssigned{0};
     std::size_t threatenedGroups{0};
+    std::size_t groupsAssignedToRegroup{0};
+    std::size_t regroupTargetsAssigned{0};
 };
 
 struct AssignmentCandidate {
@@ -84,6 +89,50 @@ int chebyshevDistance(Position lhs, Position rhs) noexcept {
     const int dx = lhs.x > rhs.x ? lhs.x - rhs.x : rhs.x - lhs.x;
     const int dy = lhs.y > rhs.y ? lhs.y - rhs.y : rhs.y - lhs.y;
     return dx > dy ? dx : dy;
+}
+
+// Choose a deterministic meeting cell close to the midpoint of two groups.
+// This reduces the number of turns needed to converge and gives both groups
+// the same objective, allowing the existing merge-plan generator to combine
+// them when they become mutually reachable.
+Position chooseMeetingPoint(
+    const BoardState& board,
+    Species actingSpecies,
+    Position first,
+    Position second
+) noexcept {
+    const int floorX = (first.x + second.x) / 2;
+    const int ceilX = (first.x + second.x + 1) / 2;
+    const int floorY = (first.y + second.y) / 2;
+    const int ceilY = (first.y + second.y + 1) / 2;
+    const Position candidates[] = {
+        {floorX, floorY}, {floorX, ceilY},
+        {ceilX, floorY}, {ceilX, ceilY},
+        first, second
+    };
+
+    Position best = first;
+    int bestCost = 1000000;
+    for (const Position candidate : candidates) {
+        if (!board.inBounds(candidate)) {
+            continue;
+        }
+        const Cell& meetingCell = board.at(candidate);
+        const bool contested = meetingCell.humans > 0 ||
+            populationFor(meetingCell, opponentOf(actingSpecies)) > 0;
+        const int cost = std::max(
+            chebyshevDistance(first, candidate),
+            chebyshevDistance(second, candidate)) +
+            (contested ? 100000 : 0);
+        if (cost < bestCost ||
+            (cost == bestCost &&
+             (candidate.y < best.y ||
+              (candidate.y == best.y && candidate.x < best.x)))) {
+            bestCost = cost;
+            best = candidate;
+        }
+    }
+    return best;
 }
 
 // Assign at most one primary group to each active house. Feasible group-house
@@ -390,6 +439,62 @@ CoordinationResult buildCoordination(
         }
     }
 
+    // Groups that have no viable house assignment otherwise have no explicit
+    // reason to coordinate. Select the strongest pair among those unassigned
+    // groups and give both a shared midpoint objective. Recompute this every
+    // turn: after a pair merges, the enlarged group can become the next anchor.
+    double bestRegroupUtility = -1.0e30;
+    std::size_t regroupFirst = groups.size();
+    std::size_t regroupSecond = groups.size();
+    const bool noViableHouseAssignment = result.distinctTargetsAssigned == 0;
+    for (std::size_t first = 0;
+         noViableHouseAssignment && first < groups.size(); ++first) {
+        if (deadlineReached(deadline)) {
+            timedOut = true;
+            return result;
+        }
+        if (groupAssigned[first]) continue;
+        for (std::size_t second = first + 1; second < groups.size(); ++second) {
+            if ((second & 63U) == 0U && deadlineReached(deadline)) {
+                timedOut = true;
+                return result;
+            }
+            if (groupAssigned[second]) continue;
+            const std::uint64_t combined =
+                static_cast<std::uint64_t>(groups[first].population) +
+                static_cast<std::uint64_t>(groups[second].population);
+            const int separation = chebyshevDistance(
+                groups[first].source, groups[second].source);
+            // Prefer a strong pair, but break close strength ties in favour of
+            // groups that can consolidate sooner.
+            const double utility = 100.0 * static_cast<double>(combined) -
+                2.0 * static_cast<double>(separation);
+            if (utility > bestRegroupUtility) {
+                bestRegroupUtility = utility;
+                regroupFirst = first;
+                regroupSecond = second;
+            }
+        }
+    }
+    if (regroupFirst < groups.size() && regroupSecond < groups.size()) {
+        const Position meetingPoint = chooseMeetingPoint(
+            board, actingSpecies,
+            groups[regroupFirst].source, groups[regroupSecond].source);
+        const std::size_t selected[] = {regroupFirst, regroupSecond};
+        for (std::size_t index : selected) {
+            GroupDirective& directive =
+                result.byCell[groups[index].cellIndex];
+            directive.hasRegroupTarget = true;
+            directive.regroupTarget = meetingPoint;
+            directive.regroupPartnerPopulation =
+                index == regroupFirst
+                    ? groups[regroupSecond].population
+                    : groups[regroupFirst].population;
+            ++result.groupsAssignedToRegroup;
+        }
+        result.regroupTargetsAssigned = 1;
+    }
+
     return result;
 }
 
@@ -495,6 +600,26 @@ double scoreSingleMovePriority(
         if (progress > bestHouseProgress) bestHouseProgress = progress;
     }
     priority += 30.0 * bestHouseProgress;
+
+    // Post-capture consolidation: when this group has no viable house target,
+    // reward progress toward the shared meeting point chosen for its strongest
+    // unassigned partner. A direct arrival is preferred because it merges the
+    // two forces in the transition engine.
+    if (directive.hasRegroupTarget) {
+        const int distanceBefore = chebyshevDistance(
+            move.source, directive.regroupTarget);
+        const int distanceAfter = chebyshevDistance(
+            move.destination, directive.regroupTarget);
+        if (distanceAfter < distanceBefore) {
+            priority += 75.0 * static_cast<double>(
+                distanceBefore - distanceAfter);
+            ++stats.regroupMovesPrioritized;
+        }
+        if (move.destination == directive.regroupTarget) {
+            priority += 260.0 + 0.05 * static_cast<double>(
+                std::min(move.count, directive.regroupPartnerPopulation));
+        }
+    }
 
     // Threat-aware movement: an outnumbered group should avoid closing with
     // the threatening force and prefer moving toward a nearby friendly group.
@@ -816,6 +941,16 @@ std::vector<DestinationBucket> makeDestinationBuckets(
                         1400.0 + 10.0 * static_cast<double>(target.humans)
                     );
                 }
+
+                if (firstDirective.hasRegroupTarget &&
+                    secondDirective.hasRegroupTarget &&
+                    firstDirective.regroupTarget == bucket.destination &&
+                    secondDirective.regroupTarget == bucket.destination) {
+                    combinedPriority = std::max(
+                        combinedPriority,
+                        1250.0 + 0.05 * static_cast<double>(
+                            first.count + second.count));
+                }
             }
         }
         bucket.priority = combinedPriority;
@@ -944,6 +1079,9 @@ MultiMoveCandidateResult generateMultiMoveCandidates(
     result.stats.distinctHouseTargetsAssigned =
         coordination.distinctTargetsAssigned;
     result.stats.threatenedGroupsDetected = coordination.threatenedGroups;
+    result.stats.groupsAssignedToRegroup =
+        coordination.groupsAssignedToRegroup;
+    result.stats.regroupTargetsAssigned = coordination.regroupTargetsAssigned;
 
     const std::vector<SourceBucket> buckets = makeSourceBuckets(
         board, actingSpecies, singles, houseObjectives, coordination,

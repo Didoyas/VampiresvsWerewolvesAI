@@ -240,6 +240,147 @@ double calculateHousePotential(
     return potential;
 }
 
+// Measures the value of consolidating groups that cannot yet convert an
+// active house individually. Unlike housePotential, this feature gives partial
+// credit to a sub-threshold force and rewards two groups for approaching a
+// common meeting point before taking that force toward a house.
+double calculateConsolidationPotential(
+    const BoardState& board,
+    Species species
+) {
+    struct Group {
+        Position position{};
+        Population population{0};
+    };
+
+    constexpr std::size_t kMaxConsolidationGroups = 16;
+    std::vector<Group> groups;
+    groups.reserve(std::min(board.cells.size(), kMaxConsolidationGroups));
+    for (std::size_t i = 0; i < board.cells.size(); ++i) {
+        const Population population = populationFor(board.cells[i], species);
+        if (population == 0) {
+            continue;
+        }
+        groups.push_back({
+            {
+                static_cast<int>(i % static_cast<std::size_t>(board.columns)),
+                static_cast<int>(i / static_cast<std::size_t>(board.columns))
+            },
+            population
+        });
+    }
+
+    if (groups.size() > kMaxConsolidationGroups) {
+        std::partial_sort(
+            groups.begin(),
+            groups.begin() + static_cast<std::ptrdiff_t>(kMaxConsolidationGroups),
+            groups.end(),
+            [](const Group& lhs, const Group& rhs) {
+                if (lhs.population != rhs.population) {
+                    return lhs.population > rhs.population;
+                }
+                if (lhs.position.y != rhs.position.y) {
+                    return lhs.position.y < rhs.position.y;
+                }
+                return lhs.position.x < rhs.position.x;
+            });
+        groups.resize(kMaxConsolidationGroups);
+    }
+
+    const auto distance = [](Position lhs, Position rhs) noexcept {
+        const int dx = std::abs(lhs.x - rhs.x);
+        const int dy = std::abs(lhs.y - rhs.y);
+        return std::max(dx, dy);
+    };
+
+    double totalPotential = 0.0;
+    for (int y = 0; y < board.rows; ++y) {
+        for (int x = 0; x < board.columns; ++x) {
+            const Position housePosition{x, y};
+            const Cell& house = board.at(housePosition);
+            if (!house.isHouse || house.humans == 0) {
+                continue;
+            }
+
+            // Do not pull groups away from distinct objectives when at least
+            // one group can already convert this house deterministically.
+            bool individuallyConvertible = false;
+            double bestSingleSubthreshold = 0.0;
+            for (const Group& group : groups) {
+                if (group.population >= house.humans) {
+                    individuallyConvertible = true;
+                    break;
+                }
+                const Population useful = std::min(group.population, house.humans);
+                const double score = static_cast<double>(useful) /
+                    (1.0 + static_cast<double>(distance(group.position, housePosition)));
+                bestSingleSubthreshold = std::max(bestSingleSubthreshold, score);
+            }
+            if (individuallyConvertible || groups.empty()) {
+                continue;
+            }
+
+            double bestPairPotential = 0.0;
+            for (std::size_t first = 0; first < groups.size(); ++first) {
+                for (std::size_t second = first + 1; second < groups.size(); ++second) {
+                    const Group& a = groups[first];
+                    const Group& b = groups[second];
+                    const std::uint64_t combined =
+                        static_cast<std::uint64_t>(a.population) +
+                        static_cast<std::uint64_t>(b.population);
+                    const Population useful = static_cast<Population>(
+                        std::min<std::uint64_t>(combined, house.humans));
+                    if (useful == 0) {
+                        continue;
+                    }
+
+                    // The optimum meeting point for two groups on a Chebyshev
+                    // grid lies near their midpoint. Check the floor/ceiling
+                    // midpoint cells, both source cells, and the house itself.
+                    const int floorX = (a.position.x + b.position.x) / 2;
+                    const int ceilX = (a.position.x + b.position.x + 1) / 2;
+                    const int floorY = (a.position.y + b.position.y) / 2;
+                    const int ceilY = (a.position.y + b.position.y + 1) / 2;
+                    const Position meetingCandidates[] = {
+                        {floorX, floorY}, {floorX, ceilY},
+                        {ceilX, floorY}, {ceilX, ceilY},
+                        a.position, b.position
+                    };
+
+                    int bestTravelCost = std::numeric_limits<int>::max();
+                    for (const Position meeting : meetingCandidates) {
+                        if (!board.inBounds(meeting)) {
+                            continue;
+                        }
+                        const int convergeTurns = std::max(
+                            distance(a.position, meeting),
+                            distance(b.position, meeting));
+                        const int approachTurns = distance(meeting, housePosition);
+                        bestTravelCost = std::min(
+                            bestTravelCost, convergeTurns + approachTurns);
+                    }
+                    if (bestTravelCost == std::numeric_limits<int>::max()) {
+                        continue;
+                    }
+
+                    const double pairScore = static_cast<double>(useful) /
+                        (1.0 + static_cast<double>(bestTravelCost));
+                    bestPairPotential = std::max(bestPairPotential, pairScore);
+                }
+            }
+
+            // Keep the nearest individual group's partial value and add a
+            // discounted pair value. The latter rises as groups converge;
+            // after they merge, the combined population is represented by
+            // bestSingleSubthreshold instead of disappearing from the score.
+            totalPotential += bestSingleSubthreshold +
+                0.35 * bestPairPotential;
+        }
+    }
+
+    return totalPotential;
+}
+
 // Returns the sum of populations in disconnected components that are below
 // the configured useful-group threshold. Components use eight-neighbour
 // connectivity because diagonal movement is allowed by the game.
@@ -434,11 +575,13 @@ bool validWeights(const EvaluationWeights& weights) noexcept {
     return std::isfinite(weights.population) &&
            std::isfinite(weights.humanPotential) &&
            std::isfinite(weights.housePotential) &&
+           std::isfinite(weights.consolidationPotential) &&
            std::isfinite(weights.threatExposure) &&
            std::isfinite(weights.fragmentation) &&
            weights.population >= 0.0 &&
            weights.humanPotential >= 0.0 &&
            weights.housePotential >= 0.0 &&
+           weights.consolidationPotential >= 0.0 &&
            weights.threatExposure >= 0.0 &&
            weights.fragmentation >= 0.0;
 }
@@ -447,6 +590,7 @@ struct EffectiveEvaluationWeights {
     double population{0.0};
     double humanPotential{0.0};
     double housePotential{0.0};
+    double consolidationPotential{0.0};
     double threatExposure{0.0};
     double fragmentation{0.0};
     double remainingHorizonFraction{1.0};
@@ -462,6 +606,7 @@ EffectiveEvaluationWeights effectiveWeightsFor(
     result.population = base.population;
     result.humanPotential = base.humanPotential;
     result.housePotential = base.housePotential;
+    result.consolidationPotential = base.consolidationPotential;
     result.threatExposure = base.threatExposure;
     result.fragmentation = base.fragmentation;
 
@@ -497,6 +642,8 @@ EffectiveEvaluationWeights effectiveWeightsFor(
     result.humanPotential = base.humanPotential *
         (1.0 - 0.75 * result.endgameUrgency);
     result.housePotential = base.housePotential *
+        (1.0 - 0.75 * result.endgameUrgency);
+    result.consolidationPotential = base.consolidationPotential *
         (1.0 - 0.75 * result.endgameUrgency);
     result.threatExposure = base.threatExposure *
         (1.0 + 0.40 * result.endgameUrgency);
@@ -588,6 +735,14 @@ EvaluationResult evaluatePosition(
         result.features.ownHousePotential -
         result.features.opponentHousePotential;
 
+    result.features.ownConsolidationPotential =
+        calculateConsolidationPotential(board, perspectiveSpecies);
+    result.features.opponentConsolidationPotential =
+        calculateConsolidationPotential(board, opponentSpecies);
+    result.features.consolidationPotentialAdvantage =
+        result.features.ownConsolidationPotential -
+        result.features.opponentConsolidationPotential;
+
     result.features.expectedThreatenedPopulation =
         calculateExpectedThreatenedPopulation(board, sideToMove);
     result.features.threatAdvantage =
@@ -621,6 +776,8 @@ EvaluationResult evaluatePosition(
         effectiveWeights.humanPotential;
     result.features.effectiveHousePotentialWeight =
         effectiveWeights.housePotential;
+    result.features.effectiveConsolidationPotentialWeight =
+        effectiveWeights.consolidationPotential;
     result.features.effectiveThreatExposureWeight =
         effectiveWeights.threatExposure;
     result.features.effectiveFragmentationWeight =
@@ -632,6 +789,8 @@ EvaluationResult evaluatePosition(
             result.features.humanPotentialAdvantage +
         effectiveWeights.housePotential *
             result.features.housePotentialAdvantage +
+        effectiveWeights.consolidationPotential *
+            result.features.consolidationPotentialAdvantage +
         effectiveWeights.threatExposure * result.features.threatAdvantage +
         effectiveWeights.fragmentation *
             result.features.fragmentationAdvantage;

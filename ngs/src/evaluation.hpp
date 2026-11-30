@@ -20,6 +20,9 @@ struct EvaluationWeights {
     // house population deterministically.
     // Start conservatively; tune through controlled self-play.
     double housePotential{0.30};
+    // Encourages otherwise-unassigned sub-threshold groups to consolidate
+    // around a force that can grow into a viable house-capturing group.
+    double consolidationPotential{0.30};
     double threatExposure{1.0};
     double fragmentation{0.20};
 
@@ -44,6 +47,7 @@ struct EvaluationFeatures {
     double populationAdvantage{0.0};
     double humanPotentialAdvantage{0.0};
     double housePotentialAdvantage{0.0};
+    double consolidationPotentialAdvantage{0.0};
     double threatAdvantage{0.0};
     double fragmentationAdvantage{0.0};
 
@@ -53,6 +57,8 @@ struct EvaluationFeatures {
     // house's current human population contribute to house potential.
     double ownHousePotential{0.0};
     double opponentHousePotential{0.0};
+    double ownConsolidationPotential{0.0};
+    double opponentConsolidationPotential{0.0};
 
     // Expected defenders lost in a one-ply attack by sideToMove.
     double expectedThreatenedPopulation{0.0};
@@ -69,6 +75,7 @@ struct EvaluationFeatures {
     double effectivePopulationWeight{0.0};
     double effectiveHumanPotentialWeight{0.0};
     double effectiveHousePotentialWeight{0.0};
+    double effectiveConsolidationPotentialWeight{0.0};
     double effectiveThreatExposureWeight{0.0};
     double effectiveFragmentationWeight{0.0};
 

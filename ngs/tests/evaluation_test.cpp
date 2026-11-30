@@ -171,6 +171,49 @@ void testHumanPotentialRewardsCoverageOfDistinctObjectives() {
            concentrated.features.ownHumanPotential);
 }
 
+void testConsolidationPotentialRewardsConvergingSubthresholdGroups() {
+    BoardState board = makeBoard(9, 9);
+    cell(board, 0, 0).vampires = 12;
+    cell(board, 6, 6).vampires = 13;
+    cell(board, 8, 8).humans = 28;
+    cell(board, 8, 8).isHouse = true;
+
+    EvaluationWeights weights;
+    weights.population = 0.0;
+    weights.humanPotential = 0.0;
+    weights.housePotential = 0.0;
+    weights.threatExposure = 0.0;
+    weights.fragmentation = 0.0;
+    weights.consolidationPotential = 1.0;
+
+    const auto separated = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(separated.valid());
+    assert(separated.features.ownHousePotential == 0.0);
+    assert(separated.features.ownConsolidationPotential > 0.0);
+
+    // Bringing the smaller group closer to its partner improves the
+    // estimated merge-and-approach cost even though neither group can yet
+    // convert the 28-human house on its own (or together).
+    cell(board, 0, 0).vampires = 0;
+    cell(board, 3, 3).vampires = 12;
+    const auto converging = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(converging.valid());
+    assert(converging.features.ownConsolidationPotential >
+           separated.features.ownConsolidationPotential);
+
+    // After merging, the combined 25-creature group retains a useful
+    // sub-threshold approach value instead of losing the consolidation signal.
+    cell(board, 3, 3).vampires = 0;
+    cell(board, 6, 6).vampires = 25;
+    const auto merged = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(merged.valid());
+    assert(merged.features.ownConsolidationPotential >
+           converging.features.ownConsolidationPotential);
+}
+
 void testSmallGroupsCanStillPursueFeasibleSmallHumanGroups() {
     BoardState board = makeBoard(5, 5);
     cell(board, 0, 0).vampires = 1;
@@ -554,6 +597,7 @@ int main() {
     testSingletonDoesNotPullTowardLargeHumanCluster();
     testLargeHumanPotentialIsNotProportionalToSourceGroupSize();
     testHumanPotentialRewardsCoverageOfDistinctObjectives();
+    testConsolidationPotentialRewardsConvergingSubthresholdGroups();
     testSmallGroupsCanStillPursueFeasibleSmallHumanGroups();
     testPairDoesNotAttractToUnconvertibleLargeHumanGroup();
     testNoThreatWithoutAdjacentEnemy();

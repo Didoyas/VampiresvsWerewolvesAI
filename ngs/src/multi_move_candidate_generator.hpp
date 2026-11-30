@@ -65,6 +65,9 @@ struct MultiMoveCandidateStats {
     std::size_t distinctHouseTargetsAssigned{0};
     std::size_t threatenedGroupsDetected{0};
     std::size_t reinforcementMovesPrioritized{0};
+    std::size_t groupsAssignedToRegroup{0};
+    std::size_t regroupTargetsAssigned{0};
+    std::size_t regroupMovesPrioritized{0};
     std::size_t threeMoveCandidatesGenerated{0};
     std::size_t fourMoveCandidatesGenerated{0};
 

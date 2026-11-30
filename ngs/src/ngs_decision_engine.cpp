@@ -161,6 +161,12 @@ void logDecisionDiagnostics(const AgentDecision& decision) {
          << decision.candidateGenerationStats.threatenedGroupsDetected
          << " reinforcement_moves_prioritized="
          << decision.candidateGenerationStats.reinforcementMovesPrioritized
+         << " regroup_groups="
+         << decision.candidateGenerationStats.groupsAssignedToRegroup
+         << " regroup_targets="
+         << decision.candidateGenerationStats.regroupTargetsAssigned
+         << " regroup_moves_prioritized="
+         << decision.candidateGenerationStats.regroupMovesPrioritized
          << " triples_generated="
          << decision.candidateGenerationStats.threeMoveCandidatesGenerated
          << " quads_generated="
