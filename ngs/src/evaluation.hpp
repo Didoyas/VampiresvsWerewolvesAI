@@ -10,9 +10,10 @@ namespace vvw::ngs {
 // These are initial heuristic values and should be tuned with self-play.
 struct EvaluationWeights {
     double population{1.0};
-    // Attraction to ordinary human cells, measured from the nearest group
-    // capable of contesting that human population. A nearby singleton cannot
-    // dominate the score for a large human cluster.
+    // Bounded proximity signal for human-occupied cells. Groups of at least
+    // three contribute a capped value, avoiding a disproportionate preference
+    // for keeping one oversized group. Deterministic house convertibility is
+    // scored separately by housePotential.
     double humanPotential{0.35};
     // Additional value for winning the race to active human houses. House
     // distance is measured only from groups large enough to convert the

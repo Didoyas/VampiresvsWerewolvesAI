@@ -13,6 +13,8 @@
 namespace vvw::ngs {
 namespace {
 
+constexpr Population kMinimumUsefulHumanGroupPopulation{3};
+
 bool isPlayableSpecies(Species species) noexcept {
     return species == Species::Vampires ||
            species == Species::Werewolves;
@@ -154,9 +156,11 @@ double calculateHumanPotential(
 ) noexcept {
     // A singleton may pursue a one-human cell, and a pair may pursue a
     // two-human cell. For larger clusters, only groups of at least three are
-    // considered, and the value is capped by the nearest capable group's
-    // population. Consequently a nearby 1-creature fragment cannot outweigh
-    // a distant, productive main force.
+    // considered and their proximity contribution is capped at three. This
+    // keeps the signal from being dominated by source-group size; deterministic
+    // house-conversion capability is represented separately by
+    // calculateHousePotential(). A nearby singleton therefore cannot mask a
+    // useful group, and splitting does not halve attraction to large human cells.
     double potential = 0.0;
 
     for (std::size_t i = 0; i < board.cells.size(); ++i) {
@@ -179,8 +183,15 @@ double calculateHumanPotential(
             continue;
         }
 
-        const Population effectiveTarget =
-            std::min(humans, field->nearestSourcePopulation[i]);
+        // This is a bounded proximity signal, not a second conversion-
+        // capability score. Larger groups must not receive proportionally
+        // more attraction to every large human cell, because that can make
+        // splitting a productive force look harmful even when the fragments
+        // can pursue separate viable houses. Exact house convertibility is
+        // accounted for independently by calculateHousePotential().
+        const Population effectiveTarget = humans <= 2
+            ? std::min(humans, field->nearestSourcePopulation[i])
+            : std::min(humans, kMinimumUsefulHumanGroupPopulation);
         const double closeness =
             1.0 / (1.0 + static_cast<double>(field->distance[i]));
         potential += static_cast<double>(effectiveTarget) * closeness;
@@ -536,23 +547,24 @@ EvaluationResult evaluatePosition(
         static_cast<double>(result.features.ownPopulation) -
         static_cast<double>(result.features.opponentPopulation);
 
-    // Human attraction is now ability-aware. A singleton can pursue a
-    // one-human cell, but it cannot make a 10-human cluster look like an
-    // immediately useful target. Groups of at least three provide the
-    // general-purpose human potential field; one- and two-human cells use
-    // matching lower thresholds.
+    // A singleton can pursue a one-human cell, and a pair can pursue a
+    // two-human cell. Groups of at least three provide the bounded general-
+    // purpose proximity field. Deterministic house-conversion capability is
+    // accounted for separately by house potential.
     const DistanceField ownDistanceForOne =
         buildDistanceMap(board, perspectiveSpecies, 1);
     const DistanceField ownDistanceForTwo =
         buildDistanceMap(board, perspectiveSpecies, 2);
     const DistanceField ownDistanceForUsefulGroup =
-        buildDistanceMap(board, perspectiveSpecies, 3);
+        buildDistanceMap(
+            board, perspectiveSpecies, kMinimumUsefulHumanGroupPopulation);
     const DistanceField opponentDistanceForOne =
         buildDistanceMap(board, opponentSpecies, 1);
     const DistanceField opponentDistanceForTwo =
         buildDistanceMap(board, opponentSpecies, 2);
     const DistanceField opponentDistanceForUsefulGroup =
-        buildDistanceMap(board, opponentSpecies, 3);
+        buildDistanceMap(
+            board, opponentSpecies, kMinimumUsefulHumanGroupPopulation);
 
     result.features.ownHumanPotential = calculateHumanPotential(
         board,

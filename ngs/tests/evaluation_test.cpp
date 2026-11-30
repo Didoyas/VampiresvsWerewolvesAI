@@ -98,10 +98,12 @@ void testSingletonDoesNotPullTowardLargeHumanCluster() {
     const auto withSingleton = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(withSingleton.valid());
+    // The ten-creature group contributes the bounded useful-group value 3,
+    // divided by 1 + Chebyshev distance 6. The nearby singleton is ignored
+    // for this 20-human cell.
     assert(std::abs(
-        withSingleton.features.ownHumanPotential - (10.0 / 7.0)) < 1e-12);
+        withSingleton.features.ownHumanPotential - (3.0 / 7.0)) < 1e-12);
 
-    // Removing the singleton must not change attraction to a 20-human target.
     cell(board, 5, 6).vampires = 0;
     const auto withoutSingleton = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
@@ -109,6 +111,64 @@ void testSingletonDoesNotPullTowardLargeHumanCluster() {
     assert(std::abs(
         withSingleton.features.ownHumanPotential -
         withoutSingleton.features.ownHumanPotential) < 1e-12);
+}
+
+void testLargeHumanPotentialIsNotProportionalToSourceGroupSize() {
+    BoardState board = makeBoard(7, 7);
+    cell(board, 0, 0).vampires = 20;
+    cell(board, 6, 6).humans = 20;
+
+    EvaluationWeights weights;
+    weights.population = 0.0;
+    weights.housePotential = 0.0;
+    weights.threatExposure = 0.0;
+    weights.fragmentation = 0.0;
+
+    const auto twenty = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(twenty.valid());
+
+    // The same group location with ten creatures must retain the same broad
+    // proximity signal. Group size is considered by housePotential instead.
+    cell(board, 0, 0).vampires = 10;
+    const auto ten = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(ten.valid());
+    assert(std::abs(
+        twenty.features.ownHumanPotential -
+        ten.features.ownHumanPotential) < 1e-12);
+    assert(std::abs(twenty.features.ownHumanPotential - (3.0 / 7.0)) < 1e-12);
+}
+
+void testHumanPotentialRewardsCoverageOfDistinctObjectives() {
+    BoardState board = makeBoard(5, 5);
+    cell(board, 2, 2).vampires = 20;
+    cell(board, 0, 0).humans = 6;
+    cell(board, 0, 0).isHouse = true;
+    cell(board, 4, 4).humans = 6;
+    cell(board, 4, 4).isHouse = true;
+
+    EvaluationWeights weights;
+    weights.population = 0.0;
+    weights.housePotential = 0.0;
+    weights.threatExposure = 0.0;
+    weights.fragmentation = 0.0;
+
+    const auto concentrated = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(concentrated.valid());
+
+    // Splitting toward the two distinct objectives reduces each objective's
+    // distance without losing proximity value merely because each group is
+    // smaller than the original 20-creature force.
+    cell(board, 2, 2).vampires = 0;
+    cell(board, 1, 1).vampires = 10;
+    cell(board, 3, 3).vampires = 10;
+    const auto split = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(split.valid());
+    assert(split.features.ownHumanPotential >
+           concentrated.features.ownHumanPotential);
 }
 
 void testSmallGroupsCanStillPursueFeasibleSmallHumanGroups() {
@@ -492,6 +552,8 @@ int main() {
     testPopulationAdvantageAndPerspectiveSymmetry();
     testHumanPotentialFavoursCloserSpecies();
     testSingletonDoesNotPullTowardLargeHumanCluster();
+    testLargeHumanPotentialIsNotProportionalToSourceGroupSize();
+    testHumanPotentialRewardsCoverageOfDistinctObjectives();
     testSmallGroupsCanStillPursueFeasibleSmallHumanGroups();
     testPairDoesNotAttractToUnconvertibleLargeHumanGroup();
     testNoThreatWithoutAdjacentEnemy();
