@@ -240,40 +240,86 @@ double calculateHousePotential(
     return potential;
 }
 
-// Measures the value of consolidating groups that cannot yet convert an
-// active house individually. Unlike housePotential, this feature gives partial
-// credit to a sub-threshold force and rewards two groups for approaching a
-// common meeting point before taking that force toward a house.
+// Measures the value of consolidating two separate groups before attacking a
+// house that neither group can convert on its own. Only genuinely feasible
+// pairs receive credit; an individual group or an underpowered pair is not
+// rewarded merely for approaching a house it cannot capture.
 double calculateConsolidationPotential(
     const BoardState& board,
     Species species
 ) {
+    // Represents one group of creatures belonging to the current species.
     struct Group {
         Position position{};
         Population population{0};
     };
 
+    // Limit pair evaluation to the largest groups to keep the calculation
+    // bounded while retaining the groups most likely to form a viable force.
     constexpr std::size_t kMaxConsolidationGroups = 16;
+
     std::vector<Group> groups;
-    groups.reserve(std::min(board.cells.size(), kMaxConsolidationGroups));
+    groups.reserve(board.cells.size());
+
+    // Collect every group currently present on the board. Keep the complete
+    // list for the global solo-capture check below; truncation happens only
+    // after that check so a smaller group cannot be overlooked.
     for (std::size_t i = 0; i < board.cells.size(); ++i) {
         const Population population = populationFor(board.cells[i], species);
         if (population == 0) {
             continue;
         }
+
         groups.push_back({
             {
-                static_cast<int>(i % static_cast<std::size_t>(board.columns)),
-                static_cast<int>(i / static_cast<std::size_t>(board.columns))
+                static_cast<int>(
+                    i % static_cast<std::size_t>(board.columns)),
+                static_cast<int>(
+                    i / static_cast<std::size_t>(board.columns))
             },
             population
         });
     }
 
+    // Consolidation requires at least two separate groups.
+    if (groups.size() < 2) {
+        return 0.0;
+    }
+
+    // ------------------------------------------------------------
+    // PHASE 1: Global protection for existing solo-capture chances.
+    // ------------------------------------------------------------
+    // If any group anywhere on the board can already convert any remaining
+    // house by itself, do not add a consolidation incentive. This is a global
+    // check across all active houses and all groups, not a per-house check.
+    // It deliberately gives normal house-target evaluation priority while an
+    // immediately achievable solo capture exists.
+    for (int y = 0; y < board.rows; ++y) {
+        for (int x = 0; x < board.columns; ++x) {
+            const Position housePosition{x, y};
+            const Cell& house = board.at(housePosition);
+
+            // Ignore non-house cells and houses with no humans remaining.
+            if (!house.isHouse || house.humans == 0) {
+                continue;
+            }
+
+            for (const Group& group : groups) {
+                if (group.population >= house.humans) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+
+    // Keep pair evaluation bounded. The global check above intentionally used
+    // every group; only the more expensive pair search is limited to the
+    // largest groups. Use deterministic position-based tie-breaking.
     if (groups.size() > kMaxConsolidationGroups) {
         std::partial_sort(
             groups.begin(),
-            groups.begin() + static_cast<std::ptrdiff_t>(kMaxConsolidationGroups),
+            groups.begin() +
+                static_cast<std::ptrdiff_t>(kMaxConsolidationGroups),
             groups.end(),
             [](const Group& lhs, const Group& rhs) {
                 if (lhs.population != rhs.population) {
@@ -287,94 +333,124 @@ double calculateConsolidationPotential(
         groups.resize(kMaxConsolidationGroups);
     }
 
+    // Chebyshev distance: the minimum number of moves between two positions
+    // when horizontal, vertical, and diagonal moves each cost one turn.
     const auto distance = [](Position lhs, Position rhs) noexcept {
         const int dx = std::abs(lhs.x - rhs.x);
         const int dy = std::abs(lhs.y - rhs.y);
         return std::max(dx, dy);
     };
 
+    // ------------------------------------------------------------
+    // PHASE 2: Reward only pairs that can actually capture a house.
+    // ------------------------------------------------------------
     double totalPotential = 0.0;
+
     for (int y = 0; y < board.rows; ++y) {
         for (int x = 0; x < board.columns; ++x) {
             const Position housePosition{x, y};
             const Cell& house = board.at(housePosition);
+
+            // Ignore non-house cells and houses with no humans remaining.
             if (!house.isHouse || house.humans == 0) {
                 continue;
             }
 
-            // Do not pull groups away from distinct objectives when at least
-            // one group can already convert this house deterministically.
-            bool individuallyConvertible = false;
-            double bestSingleSubthreshold = 0.0;
-            for (const Group& group : groups) {
-                if (group.population >= house.humans) {
-                    individuallyConvertible = true;
-                    break;
-                }
-                const Population useful = std::min(group.population, house.humans);
-                const double score = static_cast<double>(useful) /
-                    (1.0 + static_cast<double>(distance(group.position, housePosition)));
-                bestSingleSubthreshold = std::max(bestSingleSubthreshold, score);
-            }
-            if (individuallyConvertible || groups.empty()) {
-                continue;
-            }
-
             double bestPairPotential = 0.0;
+
+            // Evaluate every distinct pair of groups for this house.
             for (std::size_t first = 0; first < groups.size(); ++first) {
-                for (std::size_t second = first + 1; second < groups.size(); ++second) {
+                for (std::size_t second = first + 1;
+                     second < groups.size();
+                     ++second) {
                     const Group& a = groups[first];
                     const Group& b = groups[second];
+
+                    // Use a wider type so the population sum cannot overflow
+                    // before the feasibility comparison.
                     const std::uint64_t combined =
                         static_cast<std::uint64_t>(a.population) +
                         static_cast<std::uint64_t>(b.population);
-                    const Population useful = static_cast<Population>(
-                        std::min<std::uint64_t>(combined, house.humans));
-                    if (useful == 0) {
+
+                    // CRITICAL FEASIBILITY CHECK:
+                    // The combined force must be large enough to convert this
+                    // entire house after the two groups have joined. Do not
+                    // reward pairs that can approach but cannot capture it.
+                    if (combined <
+                        static_cast<std::uint64_t>(house.humans)) {
                         continue;
                     }
 
-                    // The optimum meeting point for two groups on a Chebyshev
-                    // grid lies near their midpoint. Check the floor/ceiling
-                    // midpoint cells, both source cells, and the house itself.
-                    const int floorX = (a.position.x + b.position.x) / 2;
-                    const int ceilX = (a.position.x + b.position.x + 1) / 2;
-                    const int floorY = (a.position.y + b.position.y) / 2;
-                    const int ceilY = (a.position.y + b.position.y + 1) / 2;
+                    // On an eight-neighbour grid, a meeting point near the
+                    // midpoint is a useful candidate for reducing the maximum
+                    // distance either group must travel before they combine.
+                    // Check floor/ceiling midpoint cells and both source cells.
+                    const int floorX =
+                        (a.position.x + b.position.x) / 2;
+                    const int ceilX =
+                        (a.position.x + b.position.x + 1) / 2;
+                    const int floorY =
+                        (a.position.y + b.position.y) / 2;
+                    const int ceilY =
+                        (a.position.y + b.position.y + 1) / 2;
+
                     const Position meetingCandidates[] = {
-                        {floorX, floorY}, {floorX, ceilY},
-                        {ceilX, floorY}, {ceilX, ceilY},
-                        a.position, b.position
+                        {floorX, floorY},
+                        {floorX, ceilY},
+                        {ceilX, floorY},
+                        {ceilX, ceilY},
+                        a.position,
+                        b.position
                     };
 
-                    int bestTravelCost = std::numeric_limits<int>::max();
+                    int bestTravelCost =
+                        std::numeric_limits<int>::max();
+
+                    // Estimate the turns to converge, then move the combined
+                    // force from the meeting point to the target house.
                     for (const Position meeting : meetingCandidates) {
                         if (!board.inBounds(meeting)) {
                             continue;
                         }
+
+                        // Both groups can move simultaneously, so convergence
+                        // takes the larger of their two meeting-point distances.
                         const int convergeTurns = std::max(
                             distance(a.position, meeting),
-                            distance(b.position, meeting));
-                        const int approachTurns = distance(meeting, housePosition);
+                            distance(b.position, meeting)
+                        );
+                        const int approachTurns =
+                            distance(meeting, housePosition);
+
                         bestTravelCost = std::min(
-                            bestTravelCost, convergeTurns + approachTurns);
+                            bestTravelCost,
+                            convergeTurns + approachTurns
+                        );
                     }
-                    if (bestTravelCost == std::numeric_limits<int>::max()) {
+
+                    if (bestTravelCost ==
+                        std::numeric_limits<int>::max()) {
                         continue;
                     }
 
-                    const double pairScore = static_cast<double>(useful) /
+                    // The pair is strong enough to capture the house, so use
+                    // the full house population as the useful value. Closer
+                    // feasible consolidations receive a higher score.
+                    const double pairScore =
+                        static_cast<double>(house.humans) /
                         (1.0 + static_cast<double>(bestTravelCost));
-                    bestPairPotential = std::max(bestPairPotential, pairScore);
+
+                    bestPairPotential = std::max(
+                        bestPairPotential,
+                        pairScore
+                    );
                 }
             }
 
-            // Keep the nearest individual group's partial value and add a
-            // discounted pair value. The latter rises as groups converge;
-            // after they merge, the combined population is represented by
-            // bestSingleSubthreshold instead of disappearing from the score.
-            totalPotential += bestSingleSubthreshold +
-                0.35 * bestPairPotential;
+            // Only feasible pairs contribute. Keep the existing 0.35 local
+            // discount so consolidation remains subordinate to other signals.
+            // There is intentionally no individual sub-threshold reward.
+            totalPotential += 0.35 * bestPairPotential;
         }
     }
 

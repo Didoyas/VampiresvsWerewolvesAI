@@ -98,12 +98,13 @@ void testSingletonDoesNotPullTowardLargeHumanCluster() {
     const auto withSingleton = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(withSingleton.valid());
-    // The ten-creature group contributes the bounded useful-group value 3,
+    // A ten-creature group contributes the bounded useful-group value 3,
     // divided by 1 + Chebyshev distance 6. The nearby singleton is ignored
     // for this 20-human cell.
     assert(std::abs(
         withSingleton.features.ownHumanPotential - (3.0 / 7.0)) < 1e-12);
 
+    // Removing the singleton must not change attraction to a 20-human target.
     cell(board, 5, 6).vampires = 0;
     const auto withoutSingleton = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
@@ -113,11 +114,11 @@ void testSingletonDoesNotPullTowardLargeHumanCluster() {
         withoutSingleton.features.ownHumanPotential) < 1e-12);
 }
 
+
 void testLargeHumanPotentialIsNotProportionalToSourceGroupSize() {
     BoardState board = makeBoard(7, 7);
     cell(board, 0, 0).vampires = 20;
     cell(board, 6, 6).humans = 20;
-
     EvaluationWeights weights;
     weights.population = 0.0;
     weights.housePotential = 0.0;
@@ -127,7 +128,6 @@ void testLargeHumanPotentialIsNotProportionalToSourceGroupSize() {
     const auto twenty = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(twenty.valid());
-
     // The same group location with ten creatures must retain the same broad
     // proximity signal. Group size is considered by housePotential instead.
     cell(board, 0, 0).vampires = 10;
@@ -153,11 +153,9 @@ void testHumanPotentialRewardsCoverageOfDistinctObjectives() {
     weights.housePotential = 0.0;
     weights.threatExposure = 0.0;
     weights.fragmentation = 0.0;
-
     const auto concentrated = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(concentrated.valid());
-
     // Splitting toward the two distinct objectives reduces each objective's
     // distance without losing proximity value merely because each group is
     // smaller than the original 20-creature force.
@@ -171,9 +169,64 @@ void testHumanPotentialRewardsCoverageOfDistinctObjectives() {
            concentrated.features.ownHumanPotential);
 }
 
-void testConsolidationPotentialRewardsConvergingSubthresholdGroups() {
+
+void testConsolidationIsSuppressedWhenAnySoloCaptureExists() {
     BoardState board = makeBoard(9, 9);
-    cell(board, 0, 0).vampires = 12;
+
+    // These two groups can combine to capture the 28-human house.
+    cell(board, 0, 8).vampires = 15;
+    cell(board, 8, 0).vampires = 13;
+    cell(board, 8, 8).humans = 28;
+    cell(board, 8, 8).isHouse = true;
+
+    // A separate small house is already individually capturable. The global
+    // gate must suppress consolidation for the entire species, not only for
+    // the small house itself.
+    cell(board, 0, 0).humans = 6;
+    cell(board, 0, 0).isHouse = true;
+
+    EvaluationWeights weights;
+    weights.population = 0.0;
+    weights.humanPotential = 0.0;
+    weights.housePotential = 0.0;
+    weights.threatExposure = 0.0;
+    weights.fragmentation = 0.0;
+    weights.consolidationPotential = 1.0;
+
+    const auto result = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(result.valid());
+    assert(result.features.ownConsolidationPotential == 0.0);
+}
+
+void testConsolidationRejectsInfeasiblePairsAndSingleGroupRewards() {
+    BoardState board = makeBoard(9, 9);
+    cell(board, 0, 0).vampires = 25;
+    cell(board, 6, 6).vampires = 1;
+    cell(board, 8, 8).humans = 28;
+    cell(board, 8, 8).isHouse = true;
+
+    EvaluationWeights weights;
+    weights.population = 0.0;
+    weights.humanPotential = 0.0;
+    weights.housePotential = 0.0;
+    weights.threatExposure = 0.0;
+    weights.fragmentation = 0.0;
+    weights.consolidationPotential = 1.0;
+
+    const auto result = evaluatePosition(
+        board, Species::Vampires, Species::Werewolves, weights);
+    assert(result.valid());
+
+    // Neither group can capture the 28-human house alone, and their combined
+    // population is only 26. Neither individual sub-threshold nor infeasible
+    // pair potential should receive a positive consolidation score.
+    assert(result.features.ownConsolidationPotential == 0.0);
+}
+
+void testConsolidationRewardsOnlyFeasiblePairs() {
+    BoardState board = makeBoard(9, 9);
+    cell(board, 0, 0).vampires = 15;
     cell(board, 6, 6).vampires = 13;
     cell(board, 8, 8).humans = 28;
     cell(board, 8, 8).isHouse = true;
@@ -189,29 +242,16 @@ void testConsolidationPotentialRewardsConvergingSubthresholdGroups() {
     const auto separated = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(separated.valid());
-    assert(separated.features.ownHousePotential == 0.0);
     assert(separated.features.ownConsolidationPotential > 0.0);
 
-    // Bringing the smaller group closer to its partner improves the
-    // estimated merge-and-approach cost even though neither group can yet
-    // convert the 28-human house on its own (or together).
-    cell(board, 0, 0).vampires = 0;
-    cell(board, 3, 3).vampires = 12;
-    const auto converging = evaluatePosition(
-        board, Species::Vampires, Species::Werewolves, weights);
-    assert(converging.valid());
-    assert(converging.features.ownConsolidationPotential >
-           separated.features.ownConsolidationPotential);
-
-    // After merging, the combined 25-creature group retains a useful
-    // sub-threshold approach value instead of losing the consolidation signal.
-    cell(board, 3, 3).vampires = 0;
-    cell(board, 6, 6).vampires = 25;
+    // Once the two groups have merged, there is no longer a pair to consolidate.
+    // The merged force can now pursue the house through ordinary house potential.
+    cell(board, 6, 6).vampires = 0;
+    cell(board, 0, 0).vampires = 28;
     const auto merged = evaluatePosition(
         board, Species::Vampires, Species::Werewolves, weights);
     assert(merged.valid());
-    assert(merged.features.ownConsolidationPotential >
-           converging.features.ownConsolidationPotential);
+    assert(merged.features.ownConsolidationPotential == 0.0);
 }
 
 void testSmallGroupsCanStillPursueFeasibleSmallHumanGroups() {
@@ -597,7 +637,9 @@ int main() {
     testSingletonDoesNotPullTowardLargeHumanCluster();
     testLargeHumanPotentialIsNotProportionalToSourceGroupSize();
     testHumanPotentialRewardsCoverageOfDistinctObjectives();
-    testConsolidationPotentialRewardsConvergingSubthresholdGroups();
+    testConsolidationIsSuppressedWhenAnySoloCaptureExists();
+    testConsolidationRejectsInfeasiblePairsAndSingleGroupRewards();
+    testConsolidationRewardsOnlyFeasiblePairs();
     testSmallGroupsCanStillPursueFeasibleSmallHumanGroups();
     testPairDoesNotAttractToUnconvertibleLargeHumanGroup();
     testNoThreatWithoutAdjacentEnemy();

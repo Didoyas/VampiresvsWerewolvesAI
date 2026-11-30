@@ -22,7 +22,10 @@ struct EvaluationWeights {
     double housePotential{0.30};
     // Encourages otherwise-unassigned sub-threshold groups to consolidate
     // around a force that can grow into a viable house-capturing group.
-    double consolidationPotential{0.30};
+    // The zero weight below deliberately disables its strategic contribution
+    // while isolating the earlier evaluator regression. Tests set this weight
+    // explicitly when validating consolidation-potential calculations.
+    double consolidationPotential{0.0};
     double threatExposure{1.0};
     double fragmentation{0.20};
 
