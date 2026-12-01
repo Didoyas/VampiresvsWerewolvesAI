@@ -49,6 +49,20 @@ enum class MultiMoveCandidateError {
     InvalidOptions
 };
 
+// Primary per-group policy selected before candidate generation. These
+// assignments guide move prioritisation; legal-plan simulation and NGS search
+// remain responsible for choosing the complete action.
+enum class GroupStrategy {
+    None,
+    Defend,
+    AttackEnemy,
+    CaptureHouse,
+    CoordinateHouseCapture,
+    ExpandHumans,
+    EndgamePreserve,
+    EndgamePressure
+};
+
 struct MultiMoveCandidateStats {
     std::size_t singleMoveCandidatesAvailable{0};
     std::size_t sourceGroupsAvailable{0};
@@ -65,9 +79,16 @@ struct MultiMoveCandidateStats {
     std::size_t distinctHouseTargetsAssigned{0};
     std::size_t threatenedGroupsDetected{0};
     std::size_t reinforcementMovesPrioritized{0};
-    std::size_t groupsAssignedToRegroup{0};
-    std::size_t regroupTargetsAssigned{0};
-    std::size_t regroupMovesPrioritized{0};
+
+    // Number of friendly groups assigned to each primary policy for this turn.
+    std::size_t groupsAssignedToDefense{0};
+    std::size_t groupsAssignedToAttack{0};
+    std::size_t groupsAssignedToSoloHouseCapture{0};
+    std::size_t groupsAssignedToCoordinatedCapture{0};
+    std::size_t groupsAssignedToExpansion{0};
+    std::size_t groupsAssignedToEndgamePreserve{0};
+    std::size_t groupsAssignedToEndgamePressure{0};
+
     std::size_t threeMoveCandidatesGenerated{0};
     std::size_t fourMoveCandidatesGenerated{0};
 

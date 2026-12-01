@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -41,15 +42,20 @@ struct HouseObjective {
     Population humans{0};
 };
 
+struct HumanObjective {
+    Position position{};
+    Population humans{0};
+};
+
 struct GroupDirective {
     Position source{};
     Population population{0};
-    bool hasRegroupTarget{false};
-    Position regroupTarget{};
-    Population regroupPartnerPopulation{0};
     bool hasTarget{false};
     bool primaryTarget{false};
     Position target{};
+    std::uint64_t targetPopulation{0};
+    Population enemyTargetPopulation{0};
+    GroupStrategy strategy{GroupStrategy::None};
     bool threatened{false};
     std::uint64_t nearbyEnemyPopulation{0};
     int nearestEnemyDistance{1000000};
@@ -65,13 +71,24 @@ struct CoordinationResult {
     std::size_t groupsAssigned{0};
     std::size_t distinctTargetsAssigned{0};
     std::size_t threatenedGroups{0};
-    std::size_t groupsAssignedToRegroup{0};
-    std::size_t regroupTargetsAssigned{0};
+    std::size_t groupsAssignedToDefense{0};
+    std::size_t groupsAssignedToAttack{0};
+    std::size_t groupsAssignedToSoloHouseCapture{0};
+    std::size_t groupsAssignedToCoordinatedCapture{0};
+    std::size_t groupsAssignedToExpansion{0};
+    std::size_t groupsAssignedToEndgamePreserve{0};
+    std::size_t groupsAssignedToEndgamePressure{0};
 };
 
 struct AssignmentCandidate {
     std::size_t groupIndex{0};
     std::size_t houseIndex{0};
+    double utility{0.0};
+};
+
+struct HumanAssignmentCandidate {
+    std::size_t groupIndex{0};
+    std::size_t humanIndex{0};
     double utility{0.0};
 };
 
@@ -91,50 +108,6 @@ int chebyshevDistance(Position lhs, Position rhs) noexcept {
     return dx > dy ? dx : dy;
 }
 
-// Choose a deterministic meeting cell close to the midpoint of two groups.
-// This reduces the number of turns needed to converge and gives both groups
-// the same objective, allowing the existing merge-plan generator to combine
-// them when they become mutually reachable.
-Position chooseMeetingPoint(
-    const BoardState& board,
-    Species actingSpecies,
-    Position first,
-    Position second
-) noexcept {
-    const int floorX = (first.x + second.x) / 2;
-    const int ceilX = (first.x + second.x + 1) / 2;
-    const int floorY = (first.y + second.y) / 2;
-    const int ceilY = (first.y + second.y + 1) / 2;
-    const Position candidates[] = {
-        {floorX, floorY}, {floorX, ceilY},
-        {ceilX, floorY}, {ceilX, ceilY},
-        first, second
-    };
-
-    Position best = first;
-    int bestCost = 1000000;
-    for (const Position candidate : candidates) {
-        if (!board.inBounds(candidate)) {
-            continue;
-        }
-        const Cell& meetingCell = board.at(candidate);
-        const bool contested = meetingCell.humans > 0 ||
-            populationFor(meetingCell, opponentOf(actingSpecies)) > 0;
-        const int cost = std::max(
-            chebyshevDistance(first, candidate),
-            chebyshevDistance(second, candidate)) +
-            (contested ? 100000 : 0);
-        if (cost < bestCost ||
-            (cost == bestCost &&
-             (candidate.y < best.y ||
-              (candidate.y == best.y && candidate.x < best.x)))) {
-            bestCost = cost;
-            best = candidate;
-        }
-    }
-    return best;
-}
-
 // Assign at most one primary group to each active house. Feasible group-house
 // pairs are ranked globally, so two nearby groups do not automatically chase
 // the same objective. Unassigned groups can become support groups when their
@@ -143,6 +116,7 @@ CoordinationResult buildCoordination(
     const BoardState& board,
     Species actingSpecies,
     const std::vector<HouseObjective>& houses,
+    const std::vector<HumanObjective>& humanCells,
     SearchDeadline deadline,
     bool& timedOut
 ) {
@@ -158,6 +132,8 @@ CoordinationResult buildCoordination(
     std::vector<std::size_t> enemyCellIndices;
     groups.reserve(board.cells.size());
     enemyCellIndices.reserve(board.cells.size());
+    std::uint64_t ownTotalPopulation = 0;
+    std::uint64_t enemyTotalPopulation = 0;
 
     for (std::size_t i = 0; i < board.cells.size(); ++i) {
         if ((i & 63U) == 0U && deadlineReached(deadline)) {
@@ -167,6 +143,7 @@ CoordinationResult buildCoordination(
         const Cell& cell = board.cells[i];
         const Population own = populationFor(cell, actingSpecies);
         if (own > 0) {
+            ownTotalPopulation += static_cast<std::uint64_t>(own);
             const Position source{
                 static_cast<int>(i % static_cast<std::size_t>(board.columns)),
                 static_cast<int>(i / static_cast<std::size_t>(board.columns))
@@ -175,10 +152,16 @@ CoordinationResult buildCoordination(
             result.byCell[i].source = source;
             result.byCell[i].population = own;
         }
-        if (populationFor(cell, opponentOf(actingSpecies)) > 0) {
+        const Population enemy = populationFor(cell, opponentOf(actingSpecies));
+        if (enemy > 0) {
+            enemyTotalPopulation += static_cast<std::uint64_t>(enemy);
             enemyCellIndices.push_back(i);
         }
     }
+
+    // A group receives at most one primary policy. Threatened groups and
+    // immediate deterministic attacks are reserved before objective assignment.
+    std::vector<unsigned char> groupAssigned(groups.size(), 0);
 
     // Build an eight-neighbour distance field from enemy cells once. Candidate
     // scoring then performs O(1) threat-distance lookups instead of rescanning
@@ -264,10 +247,60 @@ CoordinationResult buildCoordination(
             directive.nearbyEnemyPopulation > 0 &&
             2ULL * directive.nearbyEnemyPopulation >=
                 3ULL * static_cast<std::uint64_t>(directive.population);
-        if (directive.threatened) ++result.threatenedGroups;
+        if (directive.threatened) {
+            ++result.threatenedGroups;
+            ++result.groupsAssignedToDefense;
+            directive.strategy = GroupStrategy::Defend;
+            groupAssigned[g] = 1;
+        }
     }
 
-    if (houses.empty() || groups.empty()) return result;
+    // Strategy: take an adjacent deterministic win when the group is not
+    // already committed to defence. This is a tactical policy assignment;
+    // the transition simulator still resolves the actual combat result.
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (deadlineReached(deadline)) {
+            timedOut = true;
+            return result;
+        }
+        if (groupAssigned[g]) continue;
+
+        std::size_t bestEnemyIndex = board.cells.size();
+        Population bestEnemyPopulation = 0;
+        for (const std::size_t enemyIndex : enemyCellIndices) {
+            const Position enemy{
+                static_cast<int>(enemyIndex % static_cast<std::size_t>(board.columns)),
+                static_cast<int>(enemyIndex / static_cast<std::size_t>(board.columns))
+            };
+            if (chebyshevDistance(groups[g].source, enemy) != 1) continue;
+            const Population enemyPopulation = populationFor(
+                board.cells[enemyIndex], opponentOf(actingSpecies));
+            if (2ULL * static_cast<std::uint64_t>(groups[g].population) <
+                3ULL * static_cast<std::uint64_t>(enemyPopulation)) {
+                continue;
+            }
+            if (enemyPopulation > bestEnemyPopulation) {
+                bestEnemyPopulation = enemyPopulation;
+                bestEnemyIndex = enemyIndex;
+            }
+        }
+
+        if (bestEnemyIndex < board.cells.size()) {
+            GroupDirective& directive = result.byCell[groups[g].cellIndex];
+            directive.strategy = GroupStrategy::AttackEnemy;
+            directive.hasTarget = true;
+            directive.target = {
+                static_cast<int>(bestEnemyIndex % static_cast<std::size_t>(board.columns)),
+                static_cast<int>(bestEnemyIndex / static_cast<std::size_t>(board.columns))
+            };
+            directive.targetPopulation = groups[g].population;
+            directive.enemyTargetPopulation = bestEnemyPopulation;
+            groupAssigned[g] = 1;
+            ++result.groupsAssignedToAttack;
+        }
+    }
+
+    if (groups.empty()) return result;
 
     std::vector<AssignmentCandidate> candidates;
     candidates.reserve(groups.size() * houses.size());
@@ -276,6 +309,7 @@ CoordinationResult buildCoordination(
             timedOut = true;
             return result;
         }
+        if (groupAssigned[g]) continue;
         for (std::size_t h = 0; h < houses.size(); ++h) {
             // The primary assignment is reserved for groups that can capture
             // the house without relying on another group.
@@ -305,7 +339,6 @@ CoordinationResult buildCoordination(
         }
     );
 
-    std::vector<unsigned char> groupAssigned(groups.size(), 0);
     std::vector<unsigned char> houseAssigned(houses.size(), 0);
     for (const AssignmentCandidate& candidate : candidates) {
         if (deadlineReached(deadline)) {
@@ -320,10 +353,13 @@ CoordinationResult buildCoordination(
         directive.hasTarget = true;
         directive.primaryTarget = true;
         directive.target = houses[candidate.houseIndex].position;
+        directive.targetPopulation = group.population;
+        directive.strategy = GroupStrategy::CaptureHouse;
         groupAssigned[candidate.groupIndex] = 1;
         houseAssigned[candidate.houseIndex] = 1;
         result.primaryTargets.push_back(houses[candidate.houseIndex].position);
         ++result.groupsAssigned;
+        ++result.groupsAssignedToSoloHouseCapture;
         ++result.distinctTargetsAssigned;
     }
 
@@ -339,6 +375,7 @@ CoordinationResult buildCoordination(
         double bestUtility = -1.0e30;
         std::size_t bestFirst = groups.size();
         std::size_t bestSecond = groups.size();
+        std::uint64_t bestPairPopulation = 0;
         for (std::size_t first = 0; first < groups.size(); ++first) {
             if ((first & 31U) == 0U && deadlineReached(deadline)) {
                 timedOut = true;
@@ -368,6 +405,7 @@ CoordinationResult buildCoordination(
                     bestUtility = utility;
                     bestFirst = first;
                     bestSecond = second;
+                    bestPairPopulation = combined;
                 }
             }
         }
@@ -377,8 +415,11 @@ CoordinationResult buildCoordination(
                 directive.hasTarget = true;
                 directive.primaryTarget = false;
                 directive.target = houses[h].position;
+                directive.targetPopulation = bestPairPopulation;
+                directive.strategy = GroupStrategy::CoordinateHouseCapture;
                 groupAssigned[selected] = 1;
                 ++result.groupsAssigned;
+                ++result.groupsAssignedToCoordinatedCapture;
             }
             houseAssigned[h] = 1;
             result.primaryTargets.push_back(houses[h].position);
@@ -386,113 +427,169 @@ CoordinationResult buildCoordination(
         }
     }
 
-    // A second group is assigned as support only when the combined available
-    // force reaches the house's deterministic conversion threshold. This
-    // encourages a useful merge instead of two unrelated weak advances.
+    // Strategy: use a conservative endgame policy only when the game horizon
+    // is known. A material leader preserves groups; a material trailer looks
+    // for reachable enemy groups that it can defeat deterministically. This is
+    // a candidate-priority heuristic, not a forced action.
+    double remainingHorizonFraction = 1.0;
+    if (board.horizon.hasValidValues()) {
+        const double ourPliesRemaining =
+            static_cast<double>(board.horizon.ourPliesRemaining()) /
+            static_cast<double>(GameHorizon::kMaxPliesPerSide);
+        const double opponentPliesRemaining =
+            static_cast<double>(board.horizon.opponentPliesRemaining()) /
+            static_cast<double>(GameHorizon::kMaxPliesPerSide);
+        const double timeRemaining = std::clamp(
+            board.horizon.secondsRemaining() / GameHorizon::kMaxGameSeconds,
+            0.0,
+            1.0);
+        remainingHorizonFraction = std::clamp(
+            std::min({ourPliesRemaining, opponentPliesRemaining, timeRemaining}),
+            0.0,
+            1.0);
+    }
+
+    constexpr double kEndgameRemainingFraction = 0.20;
+    if (remainingHorizonFraction <= kEndgameRemainingFraction) {
+        if (ownTotalPopulation > enemyTotalPopulation) {
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                if (deadlineReached(deadline)) {
+                    timedOut = true;
+                    return result;
+                }
+                if (groupAssigned[g]) continue;
+                GroupDirective& directive = result.byCell[groups[g].cellIndex];
+                directive.strategy = GroupStrategy::EndgamePreserve;
+                groupAssigned[g] = 1;
+                ++result.groupsAssignedToEndgamePreserve;
+            }
+        } else if (ownTotalPopulation < enemyTotalPopulation) {
+            constexpr int kMaxEndgameAttackDistance = 6;
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                if (deadlineReached(deadline)) {
+                    timedOut = true;
+                    return result;
+                }
+                if (groupAssigned[g]) continue;
+
+                std::size_t bestEnemyIndex = board.cells.size();
+                int bestDistance = kMaxEndgameAttackDistance + 1;
+                Population bestEnemyPopulation = 0;
+                for (const std::size_t enemyIndex : enemyCellIndices) {
+                    const Position enemy{
+                        static_cast<int>(enemyIndex % static_cast<std::size_t>(board.columns)),
+                        static_cast<int>(enemyIndex / static_cast<std::size_t>(board.columns))
+                    };
+                    const int distance = chebyshevDistance(groups[g].source, enemy);
+                    if (distance == 0 || distance > kMaxEndgameAttackDistance ||
+                        distance > bestDistance) {
+                        continue;
+                    }
+                    const Population enemyPopulation = populationFor(
+                        board.cells[enemyIndex], opponentOf(actingSpecies));
+                    if (2ULL * static_cast<std::uint64_t>(groups[g].population) <
+                        3ULL * static_cast<std::uint64_t>(enemyPopulation)) {
+                        continue;
+                    }
+                    if (distance < bestDistance ||
+                        enemyPopulation > bestEnemyPopulation) {
+                        bestDistance = distance;
+                        bestEnemyPopulation = enemyPopulation;
+                        bestEnemyIndex = enemyIndex;
+                    }
+                }
+
+                if (bestEnemyIndex < board.cells.size()) {
+                    GroupDirective& directive = result.byCell[groups[g].cellIndex];
+                    directive.strategy = GroupStrategy::EndgamePressure;
+                    directive.hasTarget = true;
+                    directive.target = {
+                        static_cast<int>(bestEnemyIndex % static_cast<std::size_t>(board.columns)),
+                        static_cast<int>(bestEnemyIndex / static_cast<std::size_t>(board.columns))
+                    };
+                    directive.targetPopulation = groups[g].population;
+                    directive.enemyTargetPopulation = bestEnemyPopulation;
+                    groupAssigned[g] = 1;
+                    ++result.groupsAssignedToEndgamePressure;
+                }
+            }
+        }
+    }
+
+    // Strategy: expand into ordinary human cells with enough population to
+    // convert them. Keep three alternatives per group, then globally allocate
+    // distinct targets so groups do not all chase the same nearby cell.
+    constexpr std::size_t kExpansionAlternativesPerGroup = 3;
+    std::vector<HumanAssignmentCandidate> expansionCandidates;
+    expansionCandidates.reserve(groups.size() * kExpansionAlternativesPerGroup);
+
     for (std::size_t g = 0; g < groups.size(); ++g) {
         if (deadlineReached(deadline)) {
             timedOut = true;
             return result;
         }
         if (groupAssigned[g]) continue;
-        const GroupRecord& group = groups[g];
-        double bestSupportUtility = -1.0e30;
-        std::size_t bestHouse = houses.size();
-        for (std::size_t h = 0; h < houses.size(); ++h) {
-            std::uint64_t combined = group.population;
-            int primaryDistance = 1000000;
-            bool hasPrimary = false;
-            for (std::size_t primary = 0; primary < groups.size(); ++primary) {
-                if ((primary & 255U) == 0U && deadlineReached(deadline)) {
-                    timedOut = true;
-                    return result;
-                }
-                if (!groupAssigned[primary]) continue;
-                const GroupDirective& primaryDirective =
-                    result.byCell[groups[primary].cellIndex];
-                if (primaryDirective.target != houses[h].position ||
-                    !primaryDirective.primaryTarget ||
-                    !primaryDirective.threatened) continue;
-                combined += groups[primary].population;
-                primaryDistance = std::min(
-                    primaryDistance,
-                    chebyshevDistance(groups[primary].source, houses[h].position)
-                );
-                hasPrimary = true;
+
+        std::vector<HumanAssignmentCandidate> bestTargets;
+        bestTargets.reserve(kExpansionAlternativesPerGroup);
+        for (std::size_t h = 0; h < humanCells.size(); ++h) {
+            if ((h & 63U) == 0U && deadlineReached(deadline)) {
+                timedOut = true;
+                return result;
             }
-            if (!hasPrimary || combined < houses[h].humans) continue;
-            const int distance = chebyshevDistance(group.source, houses[h].position);
-            const double utility = 500.0 - 80.0 * static_cast<double>(distance) -
-                10.0 * static_cast<double>(primaryDistance);
-            if (utility > bestSupportUtility) {
-                bestSupportUtility = utility;
-                bestHouse = h;
+            if (groups[g].population < humanCells[h].humans) continue;
+
+            const int distance = chebyshevDistance(
+                groups[g].source, humanCells[h].position);
+            const double utility = 500.0 - 80.0 * static_cast<double>(distance) +
+                0.25 * static_cast<double>(humanCells[h].humans);
+            if (utility <= 0.0) continue;
+
+            HumanAssignmentCandidate candidate{g, h, utility};
+            const auto insertAt = std::find_if(
+                bestTargets.begin(), bestTargets.end(),
+                [&candidate](const HumanAssignmentCandidate& current) {
+                    return candidate.utility > current.utility;
+                });
+            bestTargets.insert(insertAt, candidate);
+            if (bestTargets.size() > kExpansionAlternativesPerGroup) {
+                bestTargets.pop_back();
             }
         }
-        if (bestHouse < houses.size()) {
-            GroupDirective& directive = result.byCell[group.cellIndex];
-            directive.hasTarget = true;
-            directive.primaryTarget = false;
-            directive.target = houses[bestHouse].position;
-            groupAssigned[g] = 1;
-            ++result.groupsAssigned;
-        }
+        expansionCandidates.insert(
+            expansionCandidates.end(), bestTargets.begin(), bestTargets.end());
     }
 
-    // Groups that have no viable house assignment otherwise have no explicit
-    // reason to coordinate. Select the strongest pair among those unassigned
-    // groups and give both a shared midpoint objective. Recompute this every
-    // turn: after a pair merges, the enlarged group can become the next anchor.
-    double bestRegroupUtility = -1.0e30;
-    std::size_t regroupFirst = groups.size();
-    std::size_t regroupSecond = groups.size();
-    const bool noViableHouseAssignment = result.distinctTargetsAssigned == 0;
-    for (std::size_t first = 0;
-         noViableHouseAssignment && first < groups.size(); ++first) {
+    std::stable_sort(
+        expansionCandidates.begin(), expansionCandidates.end(),
+        [](const HumanAssignmentCandidate& lhs,
+           const HumanAssignmentCandidate& rhs) {
+            if (lhs.utility != rhs.utility) return lhs.utility > rhs.utility;
+            if (lhs.groupIndex != rhs.groupIndex) return lhs.groupIndex < rhs.groupIndex;
+            return lhs.humanIndex < rhs.humanIndex;
+        }
+    );
+
+    std::vector<unsigned char> humanAssigned(humanCells.size(), 0);
+    for (const HumanAssignmentCandidate& candidate : expansionCandidates) {
         if (deadlineReached(deadline)) {
             timedOut = true;
             return result;
         }
-        if (groupAssigned[first]) continue;
-        for (std::size_t second = first + 1; second < groups.size(); ++second) {
-            if ((second & 63U) == 0U && deadlineReached(deadline)) {
-                timedOut = true;
-                return result;
-            }
-            if (groupAssigned[second]) continue;
-            const std::uint64_t combined =
-                static_cast<std::uint64_t>(groups[first].population) +
-                static_cast<std::uint64_t>(groups[second].population);
-            const int separation = chebyshevDistance(
-                groups[first].source, groups[second].source);
-            // Prefer a strong pair, but break close strength ties in favour of
-            // groups that can consolidate sooner.
-            const double utility = 100.0 * static_cast<double>(combined) -
-                2.0 * static_cast<double>(separation);
-            if (utility > bestRegroupUtility) {
-                bestRegroupUtility = utility;
-                regroupFirst = first;
-                regroupSecond = second;
-            }
+        if (groupAssigned[candidate.groupIndex] ||
+            humanAssigned[candidate.humanIndex]) {
+            continue;
         }
-    }
-    if (regroupFirst < groups.size() && regroupSecond < groups.size()) {
-        const Position meetingPoint = chooseMeetingPoint(
-            board, actingSpecies,
-            groups[regroupFirst].source, groups[regroupSecond].source);
-        const std::size_t selected[] = {regroupFirst, regroupSecond};
-        for (std::size_t index : selected) {
-            GroupDirective& directive =
-                result.byCell[groups[index].cellIndex];
-            directive.hasRegroupTarget = true;
-            directive.regroupTarget = meetingPoint;
-            directive.regroupPartnerPopulation =
-                index == regroupFirst
-                    ? groups[regroupSecond].population
-                    : groups[regroupFirst].population;
-            ++result.groupsAssignedToRegroup;
-        }
-        result.regroupTargetsAssigned = 1;
+
+        GroupDirective& directive = result.byCell[groups[candidate.groupIndex].cellIndex];
+        directive.hasTarget = true;
+        directive.primaryTarget = false;
+        directive.target = humanCells[candidate.humanIndex].position;
+        directive.targetPopulation = groups[candidate.groupIndex].population;
+        directive.strategy = GroupStrategy::ExpandHumans;
+        groupAssigned[candidate.groupIndex] = 1;
+        humanAssigned[candidate.humanIndex] = 1;
+        ++result.groupsAssignedToExpansion;
     }
 
     return result;
@@ -566,7 +663,16 @@ double scoreSingleMovePriority(
             timedOut = true;
             break;
         }
-        if (effectiveDestinationPopulation < objective.humans) {
+        const bool assignedSoloHouse =
+            directive.strategy == GroupStrategy::CaptureHouse &&
+            directive.target == objective.position &&
+            directive.targetPopulation >= objective.humans;
+        const bool assignedFeasiblePair =
+            directive.strategy == GroupStrategy::CoordinateHouseCapture &&
+            directive.target == objective.position &&
+            directive.targetPopulation >= objective.humans;
+        if (effectiveDestinationPopulation < objective.humans &&
+            !assignedSoloHouse && !assignedFeasiblePair) {
             continue;
         }
 
@@ -601,23 +707,49 @@ double scoreSingleMovePriority(
     }
     priority += 30.0 * bestHouseProgress;
 
-    // Post-capture consolidation: when this group has no viable house target,
-    // reward progress toward the shared meeting point chosen for its strongest
-    // unassigned partner. A direct arrival is preferred because it merges the
-    // two forces in the transition engine.
-    if (directive.hasRegroupTarget) {
-        const int distanceBefore = chebyshevDistance(
-            move.source, directive.regroupTarget);
-        const int distanceAfter = chebyshevDistance(
-            move.destination, directive.regroupTarget);
-        if (distanceAfter < distanceBefore) {
-            priority += 75.0 * static_cast<double>(
-                distanceBefore - distanceAfter);
-            ++stats.regroupMovesPrioritized;
+    // Expansion: reward progress toward the group's assigned ordinary human
+    // target only when this move's arriving force is itself sufficient to take it.
+    if (directive.strategy == GroupStrategy::ExpandHumans && directive.hasTarget) {
+        const Cell& humanTarget = board.at(directive.target);
+        if (!humanTarget.isHouse && humanTarget.humans > 0 &&
+            effectiveDestinationPopulation >= humanTarget.humans) {
+            const int beforeDistance = chebyshevDistance(move.source, directive.target);
+            const int afterDistance = chebyshevDistance(move.destination, directive.target);
+            if (afterDistance < beforeDistance) {
+                const double before = 1.0 / (1.0 + beforeDistance);
+                const double after = 1.0 / (1.0 + afterDistance);
+                priority += 22.0 * static_cast<double>(humanTarget.humans) *
+                    (after - before);
+            }
         }
-        if (move.destination == directive.regroupTarget) {
-            priority += 260.0 + 0.05 * static_cast<double>(
-                std::min(move.count, directive.regroupPartnerPopulation));
+    }
+
+    // Endgame preservation: when ahead near the horizon, prefer increasing
+    // distance from the nearest enemy; full state evaluation can still reject it.
+    if (directive.strategy == GroupStrategy::EndgamePreserve) {
+        const int sourceEnemyDistance = coordination.nearestEnemyDistanceByCell[
+            board.index(move.source)];
+        const int destinationEnemyDistance = coordination.nearestEnemyDistanceByCell[
+            board.index(move.destination)];
+        if (destinationEnemyDistance > sourceEnemyDistance) {
+            priority += 35.0 * static_cast<double>(
+                destinationEnemyDistance - sourceEnemyDistance);
+        }
+        if (enemyAtDestination > 0 &&
+            2ULL * effectiveDestinationPopulation <
+                3ULL * static_cast<std::uint64_t>(enemyAtDestination)) {
+            priority -= 200.0;
+        }
+    }
+
+    // Endgame pressure: when behind near the horizon, approach an enemy group
+    // that this group can defeat at the deterministic 1.5:1 threshold.
+    if (directive.strategy == GroupStrategy::EndgamePressure && directive.hasTarget) {
+        const int beforeDistance = chebyshevDistance(move.source, directive.target);
+        const int afterDistance = chebyshevDistance(move.destination, directive.target);
+        if (afterDistance < beforeDistance) {
+            priority += 30.0 * static_cast<double>(beforeDistance - afterDistance) +
+                0.05 * static_cast<double>(directive.enemyTargetPopulation);
         }
     }
 
@@ -941,16 +1073,6 @@ std::vector<DestinationBucket> makeDestinationBuckets(
                         1400.0 + 10.0 * static_cast<double>(target.humans)
                     );
                 }
-
-                if (firstDirective.hasRegroupTarget &&
-                    secondDirective.hasRegroupTarget &&
-                    firstDirective.regroupTarget == bucket.destination &&
-                    secondDirective.regroupTarget == bucket.destination) {
-                    combinedPriority = std::max(
-                        combinedPriority,
-                        1250.0 + 0.05 * static_cast<double>(
-                            first.count + second.count));
-                }
             }
         }
         bucket.priority = combinedPriority;
@@ -1050,16 +1172,21 @@ MultiMoveCandidateResult generateMultiMoveCandidates(
     // quota. This replaces row-major index sampling with strategic selection.
     bool helperTimedOut = false;
     std::vector<HouseObjective> houseObjectives;
+    std::vector<HumanObjective> humanObjectives;
     for (int y = 0; y < board.rows; ++y) {
         for (int x = 0; x < board.columns; ++x) {
             const Cell& cell = board.at({x, y});
-            if (cell.isHouse && cell.humans > 0) {
+            if (cell.humans == 0) continue;
+            if (cell.isHouse) {
                 houseObjectives.push_back({{x, y}, cell.humans});
+            } else {
+                humanObjectives.push_back({{x, y}, cell.humans});
             }
         }
     }
     const CoordinationResult coordination = buildCoordination(
-        board, actingSpecies, houseObjectives, deadline, helperTimedOut
+        board, actingSpecies, houseObjectives, humanObjectives,
+        deadline, helperTimedOut
     );
     if (helperTimedOut || deadlineReached(deadline)) {
         result.timedOut = true;
@@ -1079,9 +1206,17 @@ MultiMoveCandidateResult generateMultiMoveCandidates(
     result.stats.distinctHouseTargetsAssigned =
         coordination.distinctTargetsAssigned;
     result.stats.threatenedGroupsDetected = coordination.threatenedGroups;
-    result.stats.groupsAssignedToRegroup =
-        coordination.groupsAssignedToRegroup;
-    result.stats.regroupTargetsAssigned = coordination.regroupTargetsAssigned;
+    result.stats.groupsAssignedToDefense = coordination.groupsAssignedToDefense;
+    result.stats.groupsAssignedToAttack = coordination.groupsAssignedToAttack;
+    result.stats.groupsAssignedToSoloHouseCapture =
+        coordination.groupsAssignedToSoloHouseCapture;
+    result.stats.groupsAssignedToCoordinatedCapture =
+        coordination.groupsAssignedToCoordinatedCapture;
+    result.stats.groupsAssignedToExpansion = coordination.groupsAssignedToExpansion;
+    result.stats.groupsAssignedToEndgamePreserve =
+        coordination.groupsAssignedToEndgamePreserve;
+    result.stats.groupsAssignedToEndgamePressure =
+        coordination.groupsAssignedToEndgamePressure;
 
     const std::vector<SourceBucket> buckets = makeSourceBuckets(
         board, actingSpecies, singles, houseObjectives, coordination,

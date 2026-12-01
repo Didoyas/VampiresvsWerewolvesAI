@@ -161,12 +161,20 @@ void logDecisionDiagnostics(const AgentDecision& decision) {
          << decision.candidateGenerationStats.threatenedGroupsDetected
          << " reinforcement_moves_prioritized="
          << decision.candidateGenerationStats.reinforcementMovesPrioritized
-         << " regroup_groups="
-         << decision.candidateGenerationStats.groupsAssignedToRegroup
-         << " regroup_targets="
-         << decision.candidateGenerationStats.regroupTargetsAssigned
-         << " regroup_moves_prioritized="
-         << decision.candidateGenerationStats.regroupMovesPrioritized
+         << " strategy_defense_groups="
+         << decision.candidateGenerationStats.groupsAssignedToDefense
+         << " strategy_attack_groups="
+         << decision.candidateGenerationStats.groupsAssignedToAttack
+         << " strategy_solo_house_groups="
+         << decision.candidateGenerationStats.groupsAssignedToSoloHouseCapture
+         << " strategy_coordinated_capture_groups="
+         << decision.candidateGenerationStats.groupsAssignedToCoordinatedCapture
+         << " strategy_expansion_groups="
+         << decision.candidateGenerationStats.groupsAssignedToExpansion
+         << " strategy_endgame_preserve_groups="
+         << decision.candidateGenerationStats.groupsAssignedToEndgamePreserve
+         << " strategy_endgame_pressure_groups="
+         << decision.candidateGenerationStats.groupsAssignedToEndgamePressure
          << " triples_generated="
          << decision.candidateGenerationStats.threeMoveCandidatesGenerated
          << " quads_generated="

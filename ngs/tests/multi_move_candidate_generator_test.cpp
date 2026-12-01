@@ -491,6 +491,8 @@ void testMergePlansCombineGroupsToCaptureOneHouse() {
     assert(result.valid());
     assert(result.stats.mergePlansGenerated > 0);
     assert(result.stats.groupsAssignedToHouses == 2);
+    assert(result.stats.groupsAssignedToCoordinatedCapture == 2);
+    assert(result.stats.groupsAssignedToSoloHouseCapture == 0);
     assert(result.stats.distinctHouseTargetsAssigned == 1);
 
     bool foundSuccessfulMerge = false;
@@ -591,51 +593,6 @@ void testIndependentGroupsReceiveDistinctHouseObjectives() {
     assert(sources.size() == 2);
 }
 
-void testUnassignedGroupsReceiveSharedRegroupObjective() {
-    BoardState board;
-    board.rows = 7;
-    board.columns = 7;
-    board.cells.resize(49);
-    board.ourSpecies = Species::Vampires;
-    board.previousPly.known = true;
-
-    board.at({0, 0}).vampires = 12;
-    board.at({6, 6}).vampires = 13;
-    board.at({6, 0}).humans = 28;
-    board.at({6, 0}).isHouse = true;
-
-    MultiMoveCandidateOptions options;
-    options.maxSingleMoveCandidates = 2;
-    options.maxTwoMoveCandidates = 0;
-    options.maxThreeMoveCandidates = 0;
-    options.maxFourMoveCandidates = 0;
-
-    const MultiMoveCandidateResult result =
-        generateMultiMoveCandidates(board, Species::Vampires, options);
-
-    assert(result.valid());
-    assert(result.stats.groupsAssignedToHouses == 0);
-    assert(result.stats.groupsAssignedToRegroup == 2);
-    assert(result.stats.regroupTargetsAssigned == 1);
-    assert(result.stats.regroupMovesPrioritized > 0);
-    assert(result.candidates.size() == 2);
-
-    const Position meetingPoint{3, 3};
-    std::set<std::pair<int, int>> representedSources;
-    for (const TurnPlan& plan : result.candidates) {
-        assert(plan.moves.size() == 1);
-        const Move& move = plan.moves.front();
-        representedSources.insert({move.source.x, move.source.y});
-        const int before = chebyshevDistanceForTest(
-            move.source, meetingPoint);
-        const int after = chebyshevDistanceForTest(
-            move.destination, meetingPoint);
-        assert(after < before);
-        assert(validateTurnPlan(board, plan, Species::Vampires).valid());
-    }
-    assert(representedSources.size() == 2);
-}
-
 void testThreatenedGroupPrioritizesRetreatAndReinforcement() {
     BoardState board;
     board.rows = 7;
@@ -678,6 +635,81 @@ void testThreatenedGroupPrioritizesRetreatAndReinforcement() {
     assert(afterFriendlyDistance < beforeFriendlyDistance);
 }
 
+void testStrategicAttackPolicyPrioritizesDeterministicWin() {
+    BoardState board = makeBoard();
+    board.at({1, 1}).vampires = 20;
+    board.at({2, 1}).werewolves = 10;
+
+    MultiMoveCandidateOptions options;
+    options.maxSingleMoveCandidates = 1;
+    options.maxTwoMoveCandidates = 0;
+    options.maxThreeMoveCandidates = 0;
+    options.maxFourMoveCandidates = 0;
+
+    const MultiMoveCandidateResult result =
+        generateMultiMoveCandidates(board, Species::Vampires, options);
+
+    assert(result.valid());
+    assert(result.stats.groupsAssignedToAttack == 1);
+    assert(result.stats.groupsAssignedToDefense == 0);
+    assert(result.candidates.size() == 1);
+    assert(result.candidates.front().moves.size() == 1);
+    assert((result.candidates.front().moves.front().source == Position{1, 1}));
+    assert((result.candidates.front().moves.front().destination == Position{2, 1}));
+}
+
+void testStrategicExpansionAssignsDistinctFeasibleHumanTargets() {
+    BoardState board = makeBoard();
+    board.at({0, 0}).vampires = 10;
+    board.at({4, 4}).vampires = 8;
+    board.at({2, 2}).humans = 5;
+    board.at({4, 2}).humans = 6;
+
+    MultiMoveCandidateOptions options;
+    options.maxSingleMoveCandidates = 2;
+    options.maxTwoMoveCandidates = 0;
+    options.maxThreeMoveCandidates = 0;
+    options.maxFourMoveCandidates = 0;
+
+    const MultiMoveCandidateResult result =
+        generateMultiMoveCandidates(board, Species::Vampires, options);
+
+    assert(result.valid());
+    assert(result.stats.groupsAssignedToExpansion == 2);
+    assert(result.candidates.size() == 2);
+
+    for (const TurnPlan& plan : result.candidates) {
+        assert(plan.moves.size() == 1);
+        const Move& move = plan.moves.front();
+        const Position target = move.source == Position{0, 0}
+            ? Position{2, 2} : Position{4, 2};
+        assert(move.count > 0);
+        assert(chebyshevDistanceForTest(move.destination, target) <
+               chebyshevDistanceForTest(move.source, target));
+        assert(board.at(target).humans > 0);
+    }
+}
+
+void testThreatenedGroupIsExplicitlyAssignedDefenseStrategy() {
+    BoardState board = makeBoard();
+    board.at({2, 2}).vampires = 10;
+    board.at({3, 2}).werewolves = 20;
+
+    MultiMoveCandidateOptions options;
+    options.maxSingleMoveCandidates = 1;
+    options.maxTwoMoveCandidates = 0;
+    options.maxThreeMoveCandidates = 0;
+    options.maxFourMoveCandidates = 0;
+
+    const MultiMoveCandidateResult result =
+        generateMultiMoveCandidates(board, Species::Vampires, options);
+
+    assert(result.valid());
+    assert(result.stats.threatenedGroupsDetected == 1);
+    assert(result.stats.groupsAssignedToDefense == 1);
+    assert(result.stats.groupsAssignedToAttack == 0);
+}
+
 void testNoAvailableGroupsProducesValidEmptyResult() {
     BoardState board = makeBoard();
 
@@ -711,8 +743,10 @@ int main() {
     testMergePlansCombineGroupsToCaptureOneHouse();
     testSplitAndMergePlansStayWithinSharedPairQuota();
     testIndependentGroupsReceiveDistinctHouseObjectives();
-    testUnassignedGroupsReceiveSharedRegroupObjective();
     testThreatenedGroupPrioritizesRetreatAndReinforcement();
+    testStrategicAttackPolicyPrioritizesDeterministicWin();
+    testStrategicExpansionAssignsDistinctFeasibleHumanTargets();
+    testThreatenedGroupIsExplicitlyAssignedDefenseStrategy();
     testNoAvailableGroupsProducesValidEmptyResult();
 
     std::cout << "All multi-move candidate generator tests passed.\n";
