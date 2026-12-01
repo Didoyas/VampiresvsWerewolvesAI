@@ -1,0 +1,13 @@
+# Build outputs (rebuilt by build.sh / build_win.sh / build.bat)
+/vvw
+/selfplay
+/test_*
+*.exe
+!tools/MapGenerator/MapGenerator.exe
+# Logs written by vvw
+logs/
+old_logs/
+# Windows download markers, Python caches, editor tools
+*Zone.Identifier
+__pycache__/
+.qodo/

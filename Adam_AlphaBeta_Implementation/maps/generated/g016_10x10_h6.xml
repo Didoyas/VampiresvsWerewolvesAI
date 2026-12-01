@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Map Columns="10" Rows="10">
+<Humans X="3" Y="2" Count="10"/>
+<Humans X="6" Y="7" Count="10"/>
+<Humans X="3" Y="5" Count="14"/>
+<Humans X="6" Y="4" Count="14"/>
+<Humans X="1" Y="7" Count="15"/>
+<Humans X="8" Y="2" Count="15"/>
+<Humans X="1" Y="2" Count="15"/>
+<Humans X="8" Y="7" Count="15"/>
+<Humans X="4" Y="9" Count="12"/>
+<Humans X="5" Y="0" Count="12"/>
+<Humans X="0" Y="0" Count="12"/>
+<Humans X="9" Y="9" Count="12"/>
+<Werewolves X="0" Y="9" Count="6"/>
+<Vampires X="9" Y="0" Count="6"/>
+</Map>
