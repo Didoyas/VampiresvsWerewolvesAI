@@ -43,3 +43,10 @@ Desktop.ini
 
 # Professor-provided game server and map generator
 /game_server/
+
+# Allow the distributable Windows x64 client
+!vvws_cpp_client/dist/
+!vvws_cpp_client/dist/windows-x64/
+!vvws_cpp_client/dist/windows-x64/vvws_client.exe
+# Generated CMake build and test output
+/build-windows/
