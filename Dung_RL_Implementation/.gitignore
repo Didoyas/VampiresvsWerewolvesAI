@@ -1,0 +1,12 @@
+# Training output and local checks
+runs/
+submission_check/
+game*.json
+*.log
+
+# Only the shipped model is kept
+*.pt
+!best.pt
+
+# Course files stay out of the repo
+*.xml
